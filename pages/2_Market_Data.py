@@ -1,153 +1,152 @@
-"""StockWise AI — Mutual Funds, F&O and IPO data page.
+"""StockWise AI — integrated market-data explorer.
 
-Streamlit auto-discovers this file when saved under pages/.
-Requires the FastAPI market-data router documented in market_data/README.md.
+Reads the existing normalized SQLite database directly, so this page works
+without requiring a separate FastAPI process. Missing feeds are shown honestly.
 """
 from __future__ import annotations
 
+import json
 import os
-from typing import Any
+import sqlite3
+from pathlib import Path
 
 import pandas as pd
-import requests
 import streamlit as st
 
 st.set_page_config(page_title="Market Data | StockWise AI", page_icon="📊", layout="wide")
 
-API_BASE = os.getenv("STOCKWISE_API_URL", "http://127.0.0.1:8000").rstrip("/")
-API_ROOT = f"{API_BASE}/api/market-data"
+ROOT = Path(__file__).resolve().parents[1]
+DB_PATH = Path(os.getenv("STOCKWISE_MARKET_DB", str(ROOT / "data" / "stockwise_market.db")))
 
-st.markdown(
-    """
-    <style>
-    .block-container {padding-top: 1.5rem; max-width: 1450px;}
-    div[data-testid="stMetric"] {background:#f7f5ff;border:1px solid #e7e1ff;
-      padding:14px;border-radius:12px;}
-    .muted {color:#777}
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+st.markdown("""
+<style>
+.block-container{padding-top:1.2rem;max-width:1500px}
+div[data-testid="stMetric"]{background:rgba(116,83,190,.08);border:1px solid rgba(116,83,190,.2);padding:12px;border-radius:12px}
+</style>
+""", unsafe_allow_html=True)
+
+def connect():
+    if not DB_PATH.exists():
+        return None
+    con = sqlite3.connect(str(DB_PATH), timeout=15)
+    con.row_factory = sqlite3.Row
+    return con
+
+def exists(con, table):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+def count(con, table):
+    return con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if exists(con, table) else 0
+
+def records(con, sql, args=()):
+    return [dict(r) for r in con.execute(sql, args).fetchall()]
+
 st.title("Market Data")
-st.caption("Mutual funds · Futures & Options · IPOs — sourced from the connected market-data database")
+st.caption("Mutual funds · Futures & Options · IPOs | Official-source data stored in your StockWise database")
 
+with st.expander("Refresh official data feeds", expanded=False):
+    st.caption("Downloads the latest available AMFI NAV snapshot, MFAPI scheme master, NSE derivatives bhavcopy and IPO source tables. This can take a few minutes.")
+    if st.button("Refresh market data now", type="primary", key="refresh_market_feeds"):
+        with st.spinner("Fetching official market data…"):
+            try:
+                from market_data.refresh_feeds import main as refresh_market_feeds
+                refresh_market_feeds()
+                st.success("Feed refresh finished. Check source health below for each feed's result.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Feed refresh failed: {exc}")
 
-def api_get(path: str, params: dict[str, Any] | None = None) -> dict:
-    try:
-        response = requests.get(f"{API_ROOT}/{path.lstrip('/')}", params=params, timeout=20)
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException as exc:
-        st.error(
-            f"Market-data API is not reachable at {API_BASE}. "
-            "Confirm the FastAPI router is included in api/main.py and the API is running. "
-            f"Details: {exc}"
-        )
-        st.stop()
+con = connect()
+if con is None:
+    st.warning(f"Market database not found at {DB_PATH}. Your stock dashboard remains available. Run the existing market-data ingestion script to create/populate this database.")
+    st.stop()
 
+tables = ["mf_schemes", "mf_nav", "fno_files", "fno_rows", "ipo_records"]
+counts = {t: count(con, t) for t in tables}
+cols = st.columns(5)
+for col, label, key in zip(cols, ["MF schemes", "NAV records", "F&O files", "F&O rows", "IPO source rows"], tables):
+    col.metric(label, f"{counts[key]:,}")
 
-def show_source_status() -> None:
-    status = api_get("status")
-    counts = status.get("counts", {})
-    cols = st.columns(5)
-    metrics = [
-        ("MF schemes", counts.get("mf_schemes", 0)),
-        ("NAV rows", counts.get("mf_nav", 0)),
-        ("F&O files", counts.get("fno_files", 0)),
-        ("F&O rows", counts.get("fno_rows", 0)),
-        ("IPO source rows", counts.get("ipo_records", 0)),
-    ]
-    for col, (label, value) in zip(cols, metrics):
-        col.metric(label, f"{value:,}")
-    sources = status.get("sources", [])
-    if sources:
-        with st.expander("Data source health and last ingestion", expanded=False):
-            st.dataframe(pd.DataFrame(sources), use_container_width=True, hide_index=True)
+if exists(con, "source_status"):
+    with st.expander("Source health and ingestion history"):
+        st.dataframe(pd.DataFrame(records(con, "SELECT source,status,records,message,updated_at FROM source_status ORDER BY source")), use_container_width=True, hide_index=True)
 
+mf_tab, fno_tab, ipo_tab = st.tabs(["Mutual Funds", "Futures & Options", "IPOs"])
 
-show_source_status()
-tab_mf, tab_fno, tab_ipo = st.tabs(["Mutual Funds", "Futures & Options", "IPOs"])
-
-with tab_mf:
-    st.subheader("Explore mutual funds")
-    c1, c2, c3 = st.columns([2, 1, 1])
-    query = c1.text_input("Search scheme or scheme code", placeholder="e.g. HDFC, SBI, 120503")
-    category = c2.text_input("Category contains", placeholder="e.g. equity")
-    fund_house = c3.text_input("Fund house contains", placeholder="e.g. ICICI")
-    page_size = st.selectbox("Rows per page", [25, 50, 100, 200], index=1, key="mf_page_size")
-    page = st.number_input("Page", min_value=1, value=1, step=1, key="mf_page")
-    data = api_get("mutual-funds", {
-        "q": query, "category": category, "fund_house": fund_house,
-        "limit": page_size, "offset": (page - 1) * page_size,
-    })
-    st.caption(f'{data.get("total", 0):,} matching schemes')
-    items = data.get("items", [])
-    if items:
-        frame = pd.DataFrame(items)
-        frame["Latest NAV"] = frame["latest_nav"].apply(
-            lambda x: x.get("nav") if isinstance(x, dict) else None
-        )
-        frame["NAV date"] = frame["latest_nav"].apply(
-            lambda x: x.get("nav_date") if isinstance(x, dict) else None
-        )
-        frame["scheme_code"] = frame["scheme_code"].astype(str)
-        visible = frame.rename(columns={
-            "scheme_code": "Scheme code", "scheme_name": "Scheme",
-            "fund_house": "Fund house", "scheme_type": "Type",
-            "scheme_category": "Category", "isin_growth": "ISIN growth",
-            "isin_dividend": "ISIN dividend",
-        })
-        cols = [c for c in ["Scheme code", "Scheme", "Fund house", "Type",
-                            "Category", "Latest NAV", "NAV date"] if c in visible]
-        st.dataframe(visible[cols], use_container_width=True, hide_index=True)
-        codes = {f'{x["scheme_name"]} ({x["scheme_code"]})': str(x["scheme_code"]) for x in items}
-        selected = st.selectbox("View imported NAV history", ["Select a scheme"] + list(codes))
-        if selected != "Select a scheme":
-            history = api_get(f'mutual-funds/{codes[selected]}/nav', {"limit": 1000})
-            nav_rows = history.get("items", [])
-            if nav_rows:
-                hist = pd.DataFrame(nav_rows)
-                hist["nav_date"] = pd.to_datetime(hist["nav_date"], errors="coerce")
-                hist = hist.dropna(subset=["nav_date"]).sort_values("nav_date")
-                st.line_chart(hist.set_index("nav_date")["nav"])
-                st.dataframe(hist, use_container_width=True, hide_index=True)
-            else:
-                st.info("No NAV history has been imported for this scheme yet.")
+with mf_tab:
+    st.subheader("Mutual fund scheme explorer")
+    if not exists(con, "mf_schemes"):
+        st.info("Mutual-fund scheme data has not been imported yet.")
     else:
-        st.info("No schemes match these filters. Clear a filter or check the source status above.")
-    st.caption("NAV is mutual-fund end-of-day NAV, not an intraday traded price. The date is shown with each value.")
+        a,b,c = st.columns([2,1,1])
+        q = a.text_input("Search scheme / code / fund house", key="mf_q")
+        cat = b.text_input("Category contains", key="mf_cat")
+        house = c.text_input("Fund house contains", key="mf_house")
+        size = st.selectbox("Rows per page", [25,50,100,200], index=1)
+        page = st.number_input("Page", min_value=1, value=1, step=1, key="mf_page")
+        clauses=[]; params=[]
+        if q.strip():
+            clauses.append("(scheme_name LIKE ? OR scheme_code LIKE ? OR fund_house LIKE ?)")
+            params += [f"%{q.strip()}%"]*3
+        if cat.strip():
+            clauses.append("scheme_category LIKE ?"); params.append(f"%{cat.strip()}%")
+        if house.strip():
+            clauses.append("fund_house LIKE ?"); params.append(f"%{house.strip()}%")
+        where = " WHERE "+" AND ".join(clauses) if clauses else ""
+        total = con.execute("SELECT COUNT(*) FROM mf_schemes"+where, params).fetchone()[0]
+        rows = records(con, "SELECT scheme_code,scheme_name,fund_house,scheme_type,scheme_category,isin_growth,isin_dividend FROM mf_schemes"+where+" ORDER BY scheme_name LIMIT ? OFFSET ?", tuple(params)+(size,(page-1)*size))
+        st.caption(f"{total:,} matching schemes")
+        if rows:
+            for row in rows:
+                nav = con.execute("SELECT nav,nav_date,source FROM mf_nav WHERE scheme_code=? ORDER BY nav_date DESC LIMIT 1",(row["scheme_code"],)).fetchone() if exists(con,"mf_nav") else None
+                row["Latest NAV"] = nav["nav"] if nav else None
+                row["NAV date"] = nav["nav_date"] if nav else None
+                row["NAV source"] = nav["source"] if nav else None
+            df=pd.DataFrame(rows).rename(columns={"scheme_code":"Scheme code","scheme_name":"Scheme","fund_house":"Fund house","scheme_type":"Type","scheme_category":"Category","isin_growth":"ISIN growth","isin_dividend":"ISIN dividend"})
+            st.dataframe(df,use_container_width=True,hide_index=True)
+            choices={f'{r["scheme_name"]} ({r["scheme_code"]})':str(r["scheme_code"]) for r in rows}
+            selected=st.selectbox("Inspect NAV history",["Choose scheme"]+list(choices))
+            if selected!="Choose scheme" and exists(con,"mf_nav"):
+                hist=records(con,"SELECT nav_date,nav,source FROM mf_nav WHERE scheme_code=? ORDER BY nav_date",(choices[selected],))
+                if hist:
+                    h=pd.DataFrame(hist); h["nav_date"]=pd.to_datetime(h["nav_date"],errors="coerce"); h=h.dropna(subset=["nav_date"]).set_index("nav_date")
+                    st.line_chart(h["nav"]); st.dataframe(h.reset_index(),use_container_width=True,hide_index=True)
+                else: st.info("No historical NAV imported for this scheme.")
+        else: st.info("No schemes match these filters.")
+        st.caption("Mutual-fund NAV is end-of-day valuation, not an intraday traded price. Always display the NAV date.")
 
-with tab_fno:
-    st.subheader("Futures & Options reports")
-    st.caption("Only imported source rows are displayed. Empty data is not replaced with sample contracts.")
-    segment = st.text_input("Filter report segment", placeholder="Optional segment filter", key="fno_segment")
-    fno = api_get("fno", {"segment": segment, "limit": 200, "offset": 0})
-    st.metric("Imported report rows", f'{fno.get("total", 0):,}')
-    if fno.get("items"):
-        fno_frame = pd.json_normalize(fno["items"])
-        st.dataframe(fno_frame, use_container_width=True, hide_index=True)
+with fno_tab:
+    st.subheader("Exchange derivatives reports")
+    st.caption("Only imported report rows are shown; no synthetic contracts are generated.")
+    if not exists(con,"fno_rows") or counts["fno_rows"]==0:
+        st.info("No verified F&O report rows have been imported yet. Import official NSE derivatives reports to populate this section.")
     else:
-        st.info(fno.get("message") or "No F&O report rows are currently available.")
-        st.markdown(
-            "The NSE report downloader still needs a verified downloadable report endpoint. "
-            "This page will populate automatically when real report files are imported."
-        )
+        segment=st.text_input("Segment filter",key="fno_filter")
+        sql="SELECT filename,segment,row_number,payload,imported_at FROM fno_rows"
+        args=()
+        if segment.strip(): sql+=" WHERE segment LIKE ?"; args=(f"%{segment.strip()}%",)
+        sql+=" ORDER BY imported_at DESC LIMIT 500"
+        rows=records(con,sql,args)
+        for r in rows:
+            try:r["payload"]=json.loads(r["payload"])
+            except (ValueError,TypeError):pass
+        st.dataframe(pd.json_normalize(rows),use_container_width=True,hide_index=True)
 
-with tab_ipo:
-    st.subheader("IPO source data")
-    source = st.selectbox("Source", ["All sources", "SEBI", "NSE", "BSE"])
-    ipo = api_get("ipos", {
-        "source": "" if source == "All sources" else source,
-        "limit": 200, "offset": 0,
-    })
-    st.metric("Captured source rows", f'{ipo.get("total", 0):,}')
-    if ipo.get("items"):
-        ipo_frame = pd.json_normalize(ipo["items"])
-        st.dataframe(ipo_frame, use_container_width=True, hide_index=True)
-        st.warning(
-            "These are captured exchange/regulator source-table rows. They are not yet "
-            "normalized and verified IPO issue listings; confirm issue name, dates, price band "
-            "and status against the linked official source before presenting them as active IPOs."
-        )
+with ipo_tab:
+    st.subheader("IPO source records")
+    st.caption("Captured source-table records are not automatically equivalent to verified, currently open IPO issues.")
+    if not exists(con,"ipo_records") or counts["ipo_records"]==0:
+        st.info("No IPO source records imported yet.")
     else:
-        st.info(ipo.get("message") or "No IPO source rows have been imported.")
+        source=st.selectbox("Source filter",["All","SEBI","NSE","BSE"])
+        sql="SELECT source,source_url,table_number,row_number,payload,captured_at FROM ipo_records"
+        args=()
+        if source!="All": sql+=" WHERE source LIKE ?"; args=(f"%{source}%",)
+        sql+=" ORDER BY captured_at DESC LIMIT 500"
+        rows=records(con,sql,args)
+        for r in rows:
+            try:r["payload"]=json.loads(r["payload"])
+            except (ValueError,TypeError):pass
+        st.dataframe(pd.json_normalize(rows),use_container_width=True,hide_index=True)
+        st.warning("Verify issue name, dates, price band and status against the linked official source before labelling any record as an active IPO.")
+con.close()

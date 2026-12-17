@@ -21,8 +21,54 @@ st.markdown('''
 </style>
 ''', unsafe_allow_html=True)
 
+# Existing home-page index cards open a unified in-page detail view.
+from index_intelligence import render_index_details
+if st.query_params.get("sw_index") in ("NIFTY 50", "BSE SENSEX", "BANK NIFTY"):
+    render_index_details()
+    st.stop()
+
 st.title('📈 StockWise AI')
 st.caption('Indian equity market dashboard • NSE & BSE • Technical analysis • CRISP insights • Machine-learning estimates')
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_index_snapshot(symbol: str):
+    """Return the latest two available daily index closes; never synthesize missing quotes."""
+    try:
+        hist = yf.Ticker(symbol).history(period='5d', interval='1d', auto_adjust=True)
+        if hist is None or hist.empty or 'Close' not in hist:
+            return None
+        close = pd.to_numeric(hist['Close'], errors='coerce').dropna()
+        if close.empty:
+            return None
+        latest = float(close.iloc[-1])
+        previous = float(close.iloc[-2]) if len(close) > 1 else latest
+        change = (latest / previous - 1) * 100 if previous else 0.0
+        return {'value': latest, 'change': change, 'date': close.index[-1].strftime('%d %b %Y')}
+    except Exception:
+        return None
+
+st.subheader('Search Indian stocks')
+top_search = st.text_input('Search company or NSE/BSE symbol', placeholder='Try RELIANCE, TCS, Infosys or 500325', key='top_stock_search')
+st.subheader('Indian market indices')
+index_specs = [
+    ('NIFTY 50', '^NSEI'),
+    ('BSE SENSEX', '^BSESN'),
+    ('BANK NIFTY', '^NSEBANK'),
+]
+index_cols = st.columns(3)
+for col, (label, symbol) in zip(index_cols, index_specs):
+    snapshot = get_index_snapshot(symbol)
+    with col:
+        if snapshot:
+            st.metric(label, f"{snapshot['value']:,.2f}", f"{snapshot['change']:+.2f}%")
+            st.caption(f"Latest available close: {snapshot['date']} · Yahoo Finance")
+        else:
+            st.metric(label, '—')
+            st.caption('Index quote currently unavailable from provider')
+        if st.button(f"View {label} details", key=f"sw_open_{symbol}", use_container_width=True):
+            st.query_params["sw_index"] = label
+            st.rerun()
+st.divider()
 
 # Curated searchable universe. Any valid NSE/BSE symbol can also be entered manually.
 STOCKS = {
@@ -57,12 +103,30 @@ STOCKS = {
     'ONGC': ('ONGC', '500312'),
     'Coal India': ('COALINDIA', '533278'),
 }
+SECTOR_BY_STOCK = {
+    'Reliance Industries':'Energy & Diversified','Tata Consultancy Services':'Information Technology',
+    'HDFC Bank':'Banking & Finance','ICICI Bank':'Banking & Finance','Infosys':'Information Technology',
+    'State Bank of India':'Banking & Finance','Bharti Airtel':'Telecom','ITC':'FMCG',
+    'Larsen & Toubro':'Industrials & Infrastructure','Tata Motors':'Automobiles',
+    'Tata Steel':'Metals & Mining','Wipro':'Information Technology','Axis Bank':'Banking & Finance',
+    'Kotak Mahindra Bank':'Banking & Finance','Maruti Suzuki':'Automobiles',
+    'Mahindra & Mahindra':'Automobiles','Hindustan Unilever':'FMCG','Sun Pharma':'Healthcare',
+    'NTPC':'Power & Utilities','Power Grid':'Power & Utilities','Adani Enterprises':'Energy & Diversified',
+    'Bajaj Finance':'Banking & Finance','Bajaj Finserv':'Banking & Finance','Asian Paints':'Consumer & Materials',
+    'Titan Company':'Consumer & Materials','Zomato':'Consumer & Internet','HCL Technologies':'Information Technology',
+    'Tech Mahindra':'Information Technology','ONGC':'Energy & Diversified','Coal India':'Metals & Mining',
+}
 PERIODS = {'1D': ('1d', '5m'), '3M': ('3mo', '1d'), '6M': ('6mo', '1d'), '1Y': ('1y', '1d'), '5Y': ('5y', '1wk'), 'MAX': ('max', '1mo')}
 
 # --------------------------- Data functions ---------------------------
 @st.cache_data(ttl=300, show_spinner=False)
 def get_history(symbol: str, period: str, interval: str) -> pd.DataFrame:
-    df = yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=True)
+    from market_data.history_client import fetch_bse_history
+    df = fetch_bse_history(symbol, period, interval)
+    source = df.attrs.get("source", "Yahoo Finance")
+    if df.empty:
+        df = yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=True)
+        source = "Yahoo Finance"
     if df is None or df.empty:
         return pd.DataFrame()
     df = df.copy()
@@ -74,7 +138,9 @@ def get_history(symbol: str, period: str, interval: str) -> pd.DataFrame:
     for c in ['Open','High','Low','Close','Volume']:
         if c not in df:
             df[c] = np.nan
-    return df.dropna(subset=['Close'])
+    df = df.dropna(subset=['Close'])
+    df.attrs['source'] = source
+    return df
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_info(symbol: str) -> dict:
@@ -207,14 +273,19 @@ def ml_forecast(df: pd.DataFrame, horizon: int = 5):
 with st.sidebar:
     st.header('Market & stock')
     exchange=st.radio('Exchange', ['NSE','BSE'], horizontal=True, key='exchange_choice')
-    stock_names=list(STOCKS.keys())
-    chosen=st.selectbox('Choose a company', stock_names, index=0, key='company_choice')
-    manual=st.text_input('Or enter any symbol', placeholder='e.g. INFY or 500325', key='unique_manual_symbol')
+    sectors=['All sectors']+sorted(set(SECTOR_BY_STOCK.values()))
+    selected_sector=st.selectbox('Browse by sector',sectors,key='sector_choice')
+    stock_names=list(STOCKS.keys()) if selected_sector=='All sectors' else [n for n in STOCKS if SECTOR_BY_STOCK.get(n)==selected_sector]
+    chosen=st.selectbox('Choose a company',stock_names,index=0,key='company_choice')
+    manual=top_search.strip()
     symbol_map=STOCKS[chosen]
     default_symbol=symbol_map[0] if exchange=='NSE' else symbol_map[1]
     entered=manual.strip().upper()
     if entered:
-        if entered.isdigit():
+        if entered in STOCKS:
+            mapped=STOCKS[entered]
+            ticker=mapped[0]+'.NS' if exchange=='NSE' else mapped[1]+'.BO'
+        elif entered.isdigit():
             ticker=entered+'.BO'
         elif entered.endswith(('.NS','.BO')):
             ticker=entered
@@ -226,7 +297,7 @@ with st.sidebar:
     period, interval=PERIODS[period_label]
     show_sma=st.checkbox('Show SMA 20 / 50 / 200', True, key='show_sma')
     show_ema=st.checkbox('Show EMA 12 / 26', False, key='show_ema')
-    st.caption('Quotes and company data are provided by Yahoo Finance and may be delayed or unavailable for some symbols.')
+    st.caption('History uses Yahoo Finance or an explicitly configured StockWise BSE API; company data is provided by Yahoo Finance. Data may be delayed or unavailable.')
 
 # For 1D, Yahoo's intraday history has a limited window; handle unavailable data clearly.
 with st.spinner(f'Loading {ticker} market data…'):
@@ -248,7 +319,7 @@ latest=df.iloc[-1]; previous=df.iloc[-2] if len(df)>1 else latest
 price=float(latest['Close']); change=(price/float(previous['Close'])-1)*100 if float(previous['Close']) else 0
 company=info.get('longName') or info.get('shortName') or chosen
 st.subheader(f'{company}  ·  {ticker}')
-st.caption(f"{exchange} view • Latest available bar: {df.index[-1].strftime('%d %b %Y %H:%M') if period_label=='1D' else df.index[-1].strftime('%d %b %Y')}")
+st.caption(f"{ticker} • History source: {raw.attrs.get('source', 'Yahoo Finance')} • Latest available bar: {df.index[-1].strftime('%d %b %Y %H:%M') if period_label=='1D' else df.index[-1].strftime('%d %b %Y')}")
 
 m1,m2,m3,m4,m5=st.columns(5)
 m1.metric('Latest price', f'₹{price:,.2f}', pct(change))
