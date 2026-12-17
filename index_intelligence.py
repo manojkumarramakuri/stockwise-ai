@@ -7,6 +7,7 @@ import streamlit as st
 import yfinance as yf
 import plotly.graph_objects as go
 from options_chain import render_options_chain
+from market_data.index_breadth import normalize_members, constituent_snapshot, breadth_summary, movers
 
 INDEXES = {
     "NIFTY 50": ("^NSEI", "NSE", "nifty50.json"),
@@ -78,6 +79,8 @@ def constituent_quotes(tickers):
     records = []
     for ticker in tickers:
         try:
+            if not isinstance(raw.columns, pd.MultiIndex) and len(tickers) != 1:
+                continue  # Flat provider data cannot be attributed to multiple symbols.
             close = raw[ticker]["Close"].dropna() if isinstance(raw.columns, pd.MultiIndex) else raw["Close"].dropna()
             if len(close) < 2 or float(close.iloc[-2]) <= 0:
                 continue
@@ -88,7 +91,7 @@ def constituent_quotes(tickers):
             continue
     return pd.DataFrame(records)
 
-def show_constituents(name):
+def load_constituent_data(name):
     files = {
         "NIFTY 50": ["data/ind_nifty50list.csv", "data/indices/nifty50.csv"],
         "BANK NIFTY": ["data/ind_niftybanklist.csv", "data/indices/banknifty.csv"],
@@ -96,47 +99,60 @@ def show_constituents(name):
     }
     source = next((Path(p) for p in files[name] if Path(p).is_file()), None)
     if source is None:
-        st.warning("Constituent list unavailable. Add a current exchange membership CSV.")
-        return
+        return None, None, "Constituent list unavailable. Add a current exchange membership CSV."
     try:
         members = pd.read_csv(source)
-    except Exception as exc:
-        st.error(f"Could not load constituents: {exc}")
-        return
-    symbol_col = next((c for c in members if c.lower().strip() in ("symbol","ticker","security code","security_code")), None)
+    except Exception:
+        return None, None, "Could not read the constituent CSV."
+    symbol_col = next((c for c in members if c.lower().strip() in ("symbol", "ticker", "security code", "security_code")), None)
     if symbol_col is None:
-        st.warning("Constituent CSV requires a Symbol or Ticker column.")
-        return
+        return None, None, "Constituent CSV requires a Symbol or Ticker column."
     suffix = ".BO" if name == "BSE SENSEX" else ".NS"
-    members = members.copy()
-    members["Ticker"] = members[symbol_col].astype(str).str.strip().map(
-        lambda v: v if v.endswith((".NS",".BO")) else v + suffix
-    )
-    quotes = constituent_quotes(tuple(members["Ticker"].dropna().unique()))
-    if quotes.empty:
-        st.warning("Constituent prices are unavailable from Yahoo Finance.")
-        st.dataframe(members, hide_index=True, use_container_width=True)
+    members = normalize_members(members, symbol_col, suffix)
+    if members.empty:
+        return None, None, "No valid constituent symbols are available."
+    quotes = constituent_quotes(tuple(members["Ticker"]))
+    result, valid = constituent_snapshot(members, quotes)
+    return result, valid, None
+
+
+def show_constituent_overview(snapshot, compact=False):
+    result, valid, error = snapshot
+    if error:
+        st.warning(error)
         return
-    result = members.merge(quotes, on="Ticker", how="left")
-    valid = result.dropna(subset=["Change %"])
-    adv = int((valid["Change %"] > 0).sum())
-    dec = int((valid["Change %"] < 0).sum())
-    unchanged = int((valid["Change %"] == 0).sum())
-    c1,c2,c3 = st.columns(3)
-    c1.metric("Advances", adv)
-    c2.metric("Declines", dec)
-    c3.metric("Unchanged", unchanged)
-    st.progress(adv / len(valid) if len(valid) else 0)
-    st.caption(f"Prices available for {len(valid)}/{len(members)} constituents · Last available sessions: {', '.join(sorted(valid['Session'].dropna().unique()))} · Yahoo Finance (may be delayed)")
-    gainers, losers = st.tabs(["Gainers", "Losers"])
-    with gainers:
-        st.dataframe(valid.sort_values("Change %", ascending=False).head(10), hide_index=True, use_container_width=True)
-    with losers:
-        st.dataframe(valid.sort_values("Change %").head(10), hide_index=True, use_container_width=True)
-    st.subheader("All constituent stocks")
-    st.dataframe(result, hide_index=True, use_container_width=True)
-    if len(valid) < len(members):
+    if valid.empty:
+        st.info("Constituent prices are unavailable. No market breadth is calculated.")
+        return
+    counts = breadth_summary(valid)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Advances", counts["advances"])
+    c2.metric("Declines", counts["declines"])
+    c3.metric("Unchanged", counts["unchanged"])
+    st.progress(counts["advances"] / len(valid))
+    sessions = ", ".join(sorted(valid["Session"].astype(str).unique()))
+    st.caption(f"Prices available for {len(valid)}/{len(result)} constituents · Sessions: {sessions} · Yahoo Finance (may be delayed)")
+    gainers, losers = movers(valid, limit=5 if compact else 10)
+    left, right = st.columns(2)
+    for col, title, data in ((left, "Gainers", gainers), (right, "Losers", losers)):
+        with col:
+            st.markdown(f"**{title}**")
+            if data.empty:
+                st.caption("No matching moves in available quotes.")
+            else:
+                st.dataframe(data[["Ticker", "Price", "Change %", "Session"]],
+                             hide_index=True, use_container_width=True)
+    if len(valid) < len(result):
         st.info("Breadth reflects only constituents with valid quotes, not the full index.")
+
+
+def show_constituents(name, snapshot=None):
+    snapshot = snapshot if snapshot is not None else load_constituent_data(name)
+    result, valid, error = snapshot
+    show_constituent_overview(snapshot)
+    if error is None:
+        st.subheader("All constituent stocks")
+        st.dataframe(result, hide_index=True, use_container_width=True)
 
 
 def show_index_predictions(symbol):
@@ -217,16 +233,18 @@ def render_index_details():
         st.warning("Index history is unavailable from Yahoo Finance.")
     tab_names = ["Overview", "Charts", "Stocks", "Technicals", "F&O", "Predictions", "AI Summary"]
     tabs = st.tabs(tab_names)
+    snapshot = load_constituent_data(name)
     with tabs[0]:
         st.subheader("Overview")
         show_range_chart(symbol, "sw_overview_range")
-        st.caption("Market breadth and gainers/losers are in Stocks, based on installed constituent lists.")
+        st.subheader("Market Breadth")
+        show_constituent_overview(snapshot, compact=True)
     with tabs[1]:
         st.subheader("Charts")
         show_range_chart(symbol, "sw_charts_range")
     with tabs[2]:
         st.subheader("Constituent Stocks · Advances & Declines")
-        show_constituents(name)
+        show_constituents(name, snapshot)
     with tabs[3]:
         st.subheader("Technicals")
         if not hist.empty and len(hist) >= 30:
