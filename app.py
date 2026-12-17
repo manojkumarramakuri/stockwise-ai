@@ -121,31 +121,12 @@ PERIODS = {'1D': ('1d', '5m'), '3M': ('3mo', '1d'), '6M': ('6mo', '1d'), '1Y': (
 # --------------------------- Data functions ---------------------------
 @st.cache_data(ttl=300, show_spinner=False)
 def get_history(symbol: str, period: str, interval: str) -> pd.DataFrame:
-    # Exchange-backed history is authoritative when available.
-    import os
-    import requests
-    df = pd.DataFrame()
-    try:
-        base = os.environ.get("STOCKWISE_API_BASE", "http://127.0.0.1:8000").rstrip("/")
-        response = requests.get(
-            f"{base}/api/history/{symbol}",
-            params={"period": period, "interval": interval},
-            timeout=30,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        if isinstance(payload, dict) and payload.get("data"):
-            candidate = pd.DataFrame(payload["data"])
-            if "Date" in candidate and "Close" in candidate:
-                candidate["Date"] = pd.to_datetime(candidate["Date"], errors="coerce")
-                candidate["Close"] = pd.to_numeric(candidate["Close"], errors="coerce")
-                df = candidate.dropna(subset=["Date", "Close"]).set_index("Date").sort_index()
-    except (requests.RequestException, ValueError, TypeError, KeyError):
-        pass
+    from market_data.history_client import fetch_bse_history
+    df = fetch_bse_history(symbol, period, interval)
+    source = df.attrs.get("source", "Yahoo Finance")
     if df.empty:
-        if symbol.upper().endswith(".BO"):
-            return pd.DataFrame()
         df = yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=True)
+        source = "Yahoo Finance"
     if df is None or df.empty:
         return pd.DataFrame()
     df = df.copy()
@@ -157,7 +138,9 @@ def get_history(symbol: str, period: str, interval: str) -> pd.DataFrame:
     for c in ['Open','High','Low','Close','Volume']:
         if c not in df:
             df[c] = np.nan
-    return df.dropna(subset=['Close'])
+    df = df.dropna(subset=['Close'])
+    df.attrs['source'] = source
+    return df
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_info(symbol: str) -> dict:
@@ -314,7 +297,7 @@ with st.sidebar:
     period, interval=PERIODS[period_label]
     show_sma=st.checkbox('Show SMA 20 / 50 / 200', True, key='show_sma')
     show_ema=st.checkbox('Show EMA 12 / 26', False, key='show_ema')
-    st.caption('Quotes and company data are provided by Yahoo Finance and may be delayed or unavailable for some symbols.')
+    st.caption('History uses Yahoo Finance or an explicitly configured StockWise BSE API; company data is provided by Yahoo Finance. Data may be delayed or unavailable.')
 
 # For 1D, Yahoo's intraday history has a limited window; handle unavailable data clearly.
 with st.spinner(f'Loading {ticker} market data…'):
@@ -336,7 +319,7 @@ latest=df.iloc[-1]; previous=df.iloc[-2] if len(df)>1 else latest
 price=float(latest['Close']); change=(price/float(previous['Close'])-1)*100 if float(previous['Close']) else 0
 company=info.get('longName') or info.get('shortName') or chosen
 st.subheader(f'{company}  ·  {ticker}')
-st.caption(f"{exchange} view • Latest available bar: {df.index[-1].strftime('%d %b %Y %H:%M') if period_label=='1D' else df.index[-1].strftime('%d %b %Y')}")
+st.caption(f"{ticker} • History source: {raw.attrs.get('source', 'Yahoo Finance')} • Latest available bar: {df.index[-1].strftime('%d %b %Y %H:%M') if period_label=='1D' else df.index[-1].strftime('%d %b %Y')}")
 
 m1,m2,m3,m4,m5=st.columns(5)
 m1.metric('Latest price', f'₹{price:,.2f}', pct(change))
