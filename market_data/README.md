@@ -31,7 +31,17 @@ If this project has a FastAPI app, include the router after creating the app:
 from market_data.normalized_api import router as market_data_router
 app.include_router(market_data_router)
 ```
-Endpoints are under `/api/market-data`.
+Endpoints are under `/api/market-data`. The router is read-only; the Streamlit explorer continues to use the local database directly.
+
+| Endpoint | Purpose |
+|---|---|
+| `/status`, `/sources` | Imported counts and source health |
+| `/mutual-funds` | `q`, `category`, `fund_house`, `limit`, `offset` filters |
+| `/mutual-funds/{scheme_code}/nav` | Imported NAV history |
+| `/fno` | Imported rows, `segment`, `limit`, `offset` |
+| `/ipos` | Captured source rows, `source`, `limit`, `offset` |
+
+Paginated responses report the total number of matching records independently of page size. An empty source remains empty, and captured IPO records are not verified issue listings.
 
 ## Run
 ```bash
