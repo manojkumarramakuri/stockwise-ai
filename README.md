@@ -32,7 +32,8 @@ flowchart LR
     D --> F[Market-data API router]
     C --> G[Streamlit dashboard]
     E --> G
-    F --> G
+    D --> G
+    F -. Optional API integration .-> G
 ```
 
 ## Explore the code
@@ -87,6 +88,16 @@ During local project development, the advanced directional-classification experi
 
 These are **reported historical local experiment results**, not a live performance claim. The complete evaluation artifacts and training pipeline from the later local experiments are not yet verified as included in this public repository snapshot. Directional accuracy above a baseline is not evidence of reliable trading profitability. Future work includes publishing appropriate reproducible evaluation scripts, calibration results and transaction-cost-aware walk-forward tests.
 
+## Local checks
+
+The unit tests use small synthetic inputs, avoid live network requests and cover symbol validation, momentum, stability and missing factor scores. After installing the requirements, run:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The repository includes separate [syntax checks](.github/workflows/python-checks.yml) and [analytics unit tests](.github/workflows/unit-tests.yml). Consult the Actions tab for the actual result of each workflow.
+
 ## Engineering principles
 
 - Prefer transparent source labels and freshness information to simulated prices.
@@ -99,7 +110,8 @@ These are **reported historical local experiment results**, not a live performan
 
 - [ ] Synchronize the latest local training and application changes after reviewing them for secrets and data permissions.
 - [ ] Add reproducible evaluation scripts and a small synthetic test dataset.
-- [ ] Add automated unit tests for pure analytics and data validation.
+- [x] Add initial deterministic unit tests for symbol validation and factor analytics.
+- [ ] Expand offline and integration test coverage.
 - [ ] Add verified application screenshots and a short demo.
 
 ## Data and limitations
