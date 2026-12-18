@@ -30,7 +30,11 @@ def normalize_members(members: pd.DataFrame, symbol_col: str, suffix: str) -> pd
 
 
 def constituent_snapshot(members: pd.DataFrame, quotes: pd.DataFrame):
-    """Only count unique members with finite, positive, dated quote records."""
+    """Count valid quotes with ISO calendar sessions (YYYY-MM-DD).
+
+    If a ticker has multiple valid records for the newest session, the last
+    supplied record wins. Numeric epochs and timestamps are not session dates.
+    """
     columns = ["Ticker", "Price", "Change %", "Session"]
     if quotes.empty or not set(columns).issubset(quotes.columns):
         clean = pd.DataFrame(columns=columns)
@@ -38,10 +42,15 @@ def constituent_snapshot(members: pd.DataFrame, quotes: pd.DataFrame):
         clean = quotes[columns].copy()
         for col in ("Price", "Change %"):
             clean[col] = pd.to_numeric(clean[col], errors="coerce")
-        clean["_date"] = pd.to_datetime(clean["Session"], errors="coerce")
+        is_session = clean["Session"].map(
+            lambda value: isinstance(value, str) and
+            re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is not None
+        )
+        clean["_date"] = pd.to_datetime(clean["Session"].where(is_session),
+                                         format="%Y-%m-%d", errors="coerce")
         keep = (np.isfinite(clean["Price"]) & np.isfinite(clean["Change %"]) &
                 (clean["Price"] > 0) & clean["_date"].notna())
-        clean = (clean.loc[keep].sort_values("_date")
+        clean = (clean.loc[keep].sort_values("_date", kind="stable")
                  .drop_duplicates("Ticker", keep="last").drop(columns="_date"))
     result = members.merge(clean, on="Ticker", how="left")
     valid = result.dropna(subset=["Change %"])
